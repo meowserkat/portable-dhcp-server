@@ -9,7 +9,8 @@
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     try {
-        Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
+        # full path, so a powershell.exe planted next to this script is never picked up
+        Start-Process (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
     } catch { }
     exit
 }
@@ -26,6 +27,10 @@ $script:hosts    = @{}   # MAC -> host object
 $script:ifaces   = @()
 $script:cfg      = $null
 $script:leaseFile = Join-Path $PSScriptRoot 'dhcp-leases.json'
+$script:saveDue  = $false
+$script:fwRule   = 'Portable DHCP Server'
+$script:maxHosts = 1000     # oldest entries are dropped beyond this
+$script:maxLog   = 200000   # characters kept in the Log tab
 
 # ---------- IP helpers ----------
 function IpToUInt([string]$ip) {
@@ -41,10 +46,15 @@ function UIntToIp([uint32]$u) {
 function IpBytes([string]$ip) { return ([System.Net.IPAddress]::Parse($ip)).GetAddressBytes() }
 function UIntBE([uint32]$v) { $b = [BitConverter]::GetBytes($v); [Array]::Reverse($b); return $b }
 function Test-Ip([string]$s) { $o = $null; return ([System.Net.IPAddress]::TryParse($s.Trim(), [ref]$o) -and $o.AddressFamily -eq 'InterNetwork') }
+function Clean-Text([byte[]]$b) { return ([Text.Encoding]::ASCII.GetString($b) -replace '[\x00-\x1F\x7F]', '').Trim() }   # no control characters from the network
 
 # ---------- Logging ----------
 function Log([string]$msg) {
     $line = "{0}  {1}`r`n" -f (Get-Date -Format 'HH:mm:ss'), $msg
+    if ($txtLog.TextLength -gt $script:maxLog) {
+        $keep = $txtLog.Text.Substring($txtLog.TextLength - [int]($script:maxLog / 2))
+        $txtLog.Text = $keep.Substring($keep.IndexOf("`n") + 1)
+    }
     $txtLog.AppendText($line)
 }
 
@@ -108,7 +118,25 @@ function Fill-Defaults {
 function In-Pool([string]$ip) {
     if (-not $ip) { return $false }
     $u = IpToUInt $ip
-    return ($u -ge $script:cfg.StartU -and $u -le $script:cfg.EndU -and $ip -ne $script:cfg.ServerIP)
+    return ($u -ge $script:cfg.StartU -and $u -le $script:cfg.EndU -and -not $script:cfg.Reserved.ContainsKey($ip))
+}
+function Get-Reserved([string]$serverIp, [string]$gateway, [string[]]$dns, [uint32]$startU, [uint32]$maskU) {
+    # addresses that must never be leased, even if they fall inside the pool
+    $res = @{ $serverIp = $true }
+    if ($gateway) { $res[$gateway] = $true }
+    foreach ($x in $dns) { if ($x) { $res[$x] = $true } }
+    $hc = [uint32](4294967295 - $maskU)
+    if ($hc -ge 3) {
+        $net = [uint32]($startU -band $maskU)
+        $res[(UIntToIp $net)] = $true; $res[(UIntToIp ([uint32]($net + $hc)))] = $true
+    }
+    return $res
+}
+function In-ServedNet([string]$ip) {
+    # true if the address is in the pool's subnet or the serving interface's subnet
+    $u = IpToUInt $ip
+    $m = IpToUInt $script:cfg.Mask; $im = IpToUInt $script:cfg.IfMask
+    return ((($u -band $m) -eq ($script:cfg.StartU -band $m)) -or (($u -band $im) -eq ((IpToUInt $script:cfg.ServerIP) -band $im)))
 }
 function Is-IpFree([string]$ip, [string]$mac) {
     $now = Get-Date
@@ -122,21 +150,29 @@ function Get-FreeIp([string]$mac, [string]$requested) {
     if ($existing -and $existing.State -ne 'Declined' -and (In-Pool $existing.IP) -and (Is-IpFree $existing.IP $mac)) { return $existing.IP }
     if ($requested -and (In-Pool $requested) -and (Is-IpFree $requested $mac)) { return $requested }
     # prefer addresses never/long unused: first pass skips any address with an old lease record
-    $used = @{}; foreach ($l in $script:leases.Values) { $used[$l.IP] = $true }
-    for ($pass = 0; $pass -lt 2; $pass++) {
-        for ($u = $script:cfg.StartU; $u -le $script:cfg.EndU; $u++) {
-            $ip = UIntToIp $u
-            if ($ip -eq $script:cfg.ServerIP) { continue }
-            if ($pass -eq 0 -and $used.ContainsKey($ip)) { continue }
-            if (Is-IpFree $ip $mac) { return $ip }
+    $now = Get-Date; $used = @{}; $taken = @{}; $oldest = $null
+    foreach ($l in $script:leases.Values) {
+        $used[$l.IP] = $true
+        if ($l.MAC -ne $mac -and $l.Expires -gt $now -and $l.State -ne 'Released') {
+            $taken[$l.IP] = $true
+            if ($l.State -eq 'Offered' -and (-not $oldest -or $l.Expires -lt $oldest.Expires) -and (In-Pool $l.IP)) { $oldest = $l }
         }
     }
+    foreach ($skip in @($used, $taken)) {
+        for ($u = $script:cfg.StartU; $u -le $script:cfg.EndU; $u++) {
+            $ip = UIntToIp $u
+            if (-not $skip.ContainsKey($ip) -and -not $script:cfg.Reserved.ContainsKey($ip)) { return $ip }
+        }
+    }
+    # pool full: take back the oldest offer nobody accepted, so unanswered offers can't use up the pool
+    if ($oldest) { $script:leases.Remove($oldest.MAC); return $oldest.IP }
     return $null
 }
 function Set-Lease([string]$mac, [string]$ip, [string]$hostname, [string]$state, [datetime]$expires) {
     # remove any stale record holding this IP for a different MAC
+    $now = Get-Date
     foreach ($k in @($script:leases.Keys)) {
-        if ($k -ne $mac -and $script:leases[$k].IP -eq $ip -and $script:leases[$k].State -ne 'Bound') { $script:leases.Remove($k) }
+        if ($k -ne $mac -and $script:leases[$k].IP -eq $ip -and ($script:leases[$k].State -ne 'Bound' -or $script:leases[$k].Expires -le $now)) { $script:leases.Remove($k) }
     }
     $old = $script:leases[$mac]
     if (-not $hostname -and $old) { $hostname = $old.Hostname }
@@ -205,7 +241,7 @@ function Send-Reply([byte[]]$req, [byte[]]$pkt, [int]$type) {
     $ciaddr = (New-Object System.Net.IPAddress (,[byte[]]$req[12..15])).ToString()
     if ($giaddr -ne '0.0.0.0') {
         $ep = New-Object System.Net.IPEndPoint ([System.Net.IPAddress]::Parse($giaddr)), 67
-    } elseif ($ciaddr -ne '0.0.0.0' -and $type -ne 6) {
+    } elseif ($ciaddr -ne '0.0.0.0' -and $type -ne 6 -and (In-ServedNet $ciaddr)) {
         $ep = New-Object System.Net.IPEndPoint ([System.Net.IPAddress]::Parse($ciaddr)), 68
     } else {
         $ep = New-Object System.Net.IPEndPoint ([System.Net.IPAddress]::Broadcast), 68
@@ -221,15 +257,27 @@ function Handle-Packet([byte[]]$d) {
     $type = [int]$opts[53][0]
     $hlen = [math]::Min([int]$d[2], 16); if ($hlen -lt 1) { $hlen = 6 }
     $mac  = ($d[28..(27 + $hlen)] | ForEach-Object { $_.ToString('X2') }) -join ':'
-    $hostname = if ($opts.ContainsKey(12)) { [Text.Encoding]::ASCII.GetString($opts[12]).Trim([char]0) } else { '' }
-    $vendor   = if ($opts.ContainsKey(60)) { [Text.Encoding]::ASCII.GetString($opts[60]).Trim([char]0) } else { '' }
+    $hostname = if ($opts.ContainsKey(12)) { Clean-Text $opts[12] } else { '' }
+    $vendor   = if ($opts.ContainsKey(60)) { Clean-Text $opts[60] } else { '' }
     $reqIp    = if ($opts.ContainsKey(50) -and $opts[50].Length -eq 4) { (New-Object System.Net.IPAddress (,[byte[]]$opts[50])).ToString() } else { $null }
     $srvId    = if ($opts.ContainsKey(54) -and $opts[54].Length -eq 4) { (New-Object System.Net.IPAddress (,[byte[]]$opts[54])).ToString() } else { $null }
     $ciaddr   = (New-Object System.Net.IPAddress (,[byte[]]$d[12..15])).ToString()
     $tname    = $MsgNames[$type]; if (-not $tname) { $tname = "TYPE$type" }
 
+    # only answer relays in a subnet we serve; the relay address is where the reply gets sent
+    $giaddr = (New-Object System.Net.IPAddress (,[byte[]]$d[24..27])).ToString()
+    if ($giaddr -ne '0.0.0.0' -and -not (In-ServedNet $giaddr)) {
+        Log "!! Ignored $tname from $mac - relay $giaddr is outside the served subnet"
+        return
+    }
+
     # host tracking
     $h = $script:hosts[$mac]
+    if (-not $h -and $script:hosts.Count -ge $script:maxHosts) {
+        # drop the oldest tenth, devices that never got an address first
+        $drop = @($script:hosts.Values | Sort-Object @{e={[bool]$_.IP}}, LastSeen | Select-Object -First ([int]($script:maxHosts / 10)))
+        foreach ($x in $drop) { $script:hosts.Remove($x.MAC) }
+    }
     if (-not $h) { $h = [pscustomobject]@{ MAC = $mac; Hostname = ''; Vendor = ''; IP = ''; LastMsg = ''; LastSeen = $null; Count = 0 }; $script:hosts[$mac] = $h }
     if ($hostname) { $h.Hostname = $hostname }
     if ($vendor)   { $h.Vendor = $vendor }
@@ -259,22 +307,26 @@ function Handle-Packet([byte[]]$d) {
                 Send-Reply $d (Build-Reply $d 5 $want $true) 5
                 $h.IP = $want
                 Log "-> ACK $want to $mac"
-                Save-Leases
+                $script:saveDue = $true
             } else {
                 Send-Reply $d (Build-Reply $d 6 $null $false) 6
                 Log "-> NAK to $mac (requested $want)"
             }
         }
         4 { # DECLINE
-            if ($reqIp) {
+            # only the device we gave the address to may decline it
+            $l = $script:leases[$mac]
+            if ($reqIp -and $l -and $l.IP -eq $reqIp -and $l.State -in 'Offered','Bound' -and (In-Pool $reqIp) -and (-not $srvId -or $srvId -eq $script:cfg.ServerIP)) {
                 $script:leases["DECLINED-$reqIp"] = [pscustomobject]@{ MAC = "DECLINED-$reqIp"; IP = $reqIp; Hostname = '(address conflict)'; State = 'Declined'; Expires = $now.AddMinutes(10) }
-                if ($script:leases[$mac] -and $script:leases[$mac].IP -eq $reqIp) { $script:leases.Remove($mac) }
+                $script:leases.Remove($mac)
                 Log "!! $mac declined $reqIp (conflict) - quarantined 10 min"
+            } else {
+                Log "   ignored DECLINE from $mac - it does not hold $reqIp"
             }
         }
         7 { # RELEASE
             $l = $script:leases[$mac]
-            if ($l) { $l.State = 'Released'; $l.Expires = $now; Log "   $mac released $($l.IP)"; Save-Leases }
+            if ($l) { $l.State = 'Released'; $l.Expires = $now; Log "   $mac released $($l.IP)"; $script:saveDue = $true }
         }
         8 { # INFORM
             Send-Reply $d (Build-Reply $d 5 $null $false) 5
@@ -285,6 +337,7 @@ function Handle-Packet([byte[]]$d) {
 }
 
 # ---------- Start / Stop ----------
+function Remove-FirewallRule { Get-NetFirewallRule -DisplayName $script:fwRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue }
 function Start-Dhcp {
     if ($cmbIf.SelectedIndex -lt 0) { [void][Windows.Forms.MessageBox]::Show('Select an interface.'); return }
     $iface = $script:ifaces[$cmbIf.SelectedIndex]
@@ -305,25 +358,32 @@ function Start-Dhcp {
         if ($r -ne 'Yes') { return }
     }
 
+    $gw  = if ($txtGw.Text.Trim()) { UIntToIp (IpToUInt $txtGw.Text.Trim()) } else { '' }
+    $dns = @($dns | ForEach-Object { UIntToIp (IpToUInt $_) })
     $script:cfg = [pscustomobject]@{
-        ServerIP = $iface.IP; StartU = $s; EndU = $e; Mask = $txtMask.Text.Trim()
-        Gateway = $txtGw.Text.Trim(); Dns = $dns; LeaseSecs = $mins * 60
+        ServerIP = $iface.IP; IfMask = $iface.Mask; StartU = $s; EndU = $e; Mask = $txtMask.Text.Trim()
+        Gateway = $gw; Dns = $dns; LeaseSecs = $mins * 60
+        Reserved = (Get-Reserved $iface.IP $gw $dns $s $m)
     }
 
     try {
-        if (-not (Get-NetFirewallRule -DisplayName 'Portable DHCP Server' -ErrorAction SilentlyContinue)) {
-            New-NetFirewallRule -DisplayName 'Portable DHCP Server' -Direction Inbound -Protocol UDP -LocalPort 67 -Action Allow | Out-Null
-        }
+        # this program and this interface only; removed again on Stop
+        Remove-FirewallRule
+        $exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        New-NetFirewallRule -DisplayName $script:fwRule -Direction Inbound -Protocol UDP -LocalPort 67 -Program $exe -InterfaceAlias $iface.Name -Action Allow -ErrorAction Stop | Out-Null
     } catch { Log "Warning: could not add firewall rule: $($_.Exception.Message)" }
 
     try {
         $u = New-Object System.Net.Sockets.UdpClient
-        $u.Client.SetSocketOption([System.Net.Sockets.SocketOptionLevel]::Socket, [System.Net.Sockets.SocketOptionName]::ReuseAddress, $true)
+        $u.ExclusiveAddressUse = $true   # no other program may share the port
         $u.EnableBroadcast = $true
         $u.Client.Bind((New-Object System.Net.IPEndPoint ([System.Net.IPAddress]::Parse($iface.IP)), 67))
         $script:udp = $u
     } catch {
-        [void][Windows.Forms.MessageBox]::Show("Could not bind UDP port 67 on $($iface.IP):`n$($_.Exception.Message)`n`nIs another DHCP server (or ICS) running?", 'Error', 'OK', 'Error')
+        $err = $_
+        if ($u) { $u.Close() }
+        try { Remove-FirewallRule } catch { }
+        [void][Windows.Forms.MessageBox]::Show("Could not bind UDP port 67 on $($iface.IP):`n$($err.Exception.Message)`n`nIs another DHCP server (or ICS) running?", 'Error', 'OK', 'Error')
         return
     }
     $script:running = $true
@@ -335,7 +395,9 @@ function Stop-Dhcp {
     if ($script:udp) { try { $script:udp.Close() } catch { } ; $script:udp = $null }
     $script:running = $false
     Set-UiRunning $false
+    $script:saveDue = $false
     Save-Leases
+    try { Remove-FirewallRule } catch { Log "Warning: could not remove firewall rule: $($_.Exception.Message)" }
     Log '=== DHCP stopped'
 }
 
@@ -450,11 +512,13 @@ $btnStop.Add_Click({ Stop-Dhcp; Refresh-Lists })
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 100
 $script:tick = 0
+$script:nextRefresh = Get-Date
 $timer.Add_Tick({
     if ($script:running -and $script:udp) {
         try {
-            $n = 0
-            while ($script:udp -and $script:udp.Available -gt 0 -and $n -lt 50) {
+            # at most 50 packets or 50 ms per tick, so a flood can't lock up the window
+            $n = 0; $sw = [Diagnostics.Stopwatch]::StartNew()
+            while ($script:udp -and $script:udp.Available -gt 0 -and $n -lt 50 -and $sw.ElapsedMilliseconds -lt 50) {
                 $ep = New-Object System.Net.IPEndPoint ([System.Net.IPAddress]::Any), 0
                 $data = $script:udp.Receive([ref]$ep)
                 try { Handle-Packet $data } catch { Log "Error handling packet: $($_.Exception.Message)" }
@@ -463,7 +527,12 @@ $timer.Add_Tick({
         } catch { Log "Socket error: $($_.Exception.Message)" }
     }
     $script:tick++
-    if ($script:dirty -or ($script:tick % 10 -eq 0)) { Refresh-Lists }   # refresh countdowns every second
+    if ($script:saveDue -and ($script:tick % 10 -eq 0)) { $script:saveDue = $false; Save-Leases }   # at most one write a second
+    if (($script:dirty -or ($script:tick % 10 -eq 0)) -and (Get-Date) -ge $script:nextRefresh) {   # refresh countdowns every second
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        Refresh-Lists
+        $script:nextRefresh = (Get-Date).AddMilliseconds(4 * $sw.ElapsedMilliseconds)   # long lists refresh less often
+    }
 })
 
 $form.Add_FormClosing({ $timer.Stop(); if ($script:running) { Stop-Dhcp } })
