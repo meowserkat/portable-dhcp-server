@@ -1,0 +1,2 @@
+# Written by the server at runtime; holds device names and MAC addresses
+dhcp-leases.json

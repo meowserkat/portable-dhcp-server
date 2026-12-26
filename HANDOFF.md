@@ -11,7 +11,7 @@ This file covers why it is built this way, what has been checked, and what's lef
 | `DhcpServer.ps1` | The whole app: UI, packet handling, leases, firewall rule |
 | `Start-DhcpServer.bat` | Double-click launcher |
 | `README.md` | Usage and limits |
-| `dhcp-leases.json` | Created next to the script at runtime; not in the repo |
+| `dhcp-leases.json` | Created next to the script at runtime; ignored by git |
 
 ## Current status
 
@@ -45,8 +45,7 @@ This file covers why it is built this way, what has been checked, and what's lef
    - [ ] Start again, then close the window. The rule is gone, and the leases are listed on reopening.
    - [ ] With Internet Connection Sharing using port 67, Start shows "Could not bind".
 2. **Fix whatever that turns up**, then update the status here and in the README.
-3. **Add `dhcp-leases.json` to `.gitignore`.** It isn't ignored, the repo is public, and it holds device names and MAC addresses. Until then, don't commit it.
-4. **Fix the Remaining column for leases over 24 hours.** Its format leaves out days, so 49 hours would show as `01:00:00`. Found by reading the code; the default lease is 60 minutes.
+3. **Fix the Remaining column for leases over 24 hours.** Its format leaves out days, so 49 hours would show as `01:00:00`. Found by reading the code; the default lease is 60 minutes.
 
 ## Known limit
 
