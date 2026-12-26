@@ -408,7 +408,8 @@ function Refresh-Lists {
     foreach ($l in ($script:leases.Values | Sort-Object { try { IpToUInt $_.IP } catch { 0 } })) {
         $state = $l.State
         if ($state -eq 'Bound' -and $l.Expires -le $now) { $state = 'Expired' }
-        $remain = if ($l.Expires -gt $now) { '{0:hh\:mm\:ss}' -f ($l.Expires - $now) } else { '-' }
+        $left = $l.Expires - $now
+        $remain = if ($left.Ticks -le 0) { '-' } elseif ($left.Days) { '{0}d {1:hh\:mm\:ss}' -f $left.Days, $left } else { '{0:hh\:mm\:ss}' -f $left }
         $it = New-Object Windows.Forms.ListViewItem($l.IP)
         [void]$it.SubItems.Add($l.MAC); [void]$it.SubItems.Add([string]$l.Hostname)
         [void]$it.SubItems.Add($state); [void]$it.SubItems.Add($l.Expires.ToString('yyyy-MM-dd HH:mm:ss')); [void]$it.SubItems.Add($remain)

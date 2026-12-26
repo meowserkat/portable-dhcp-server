@@ -45,8 +45,6 @@ This file covers why it is built this way, what has been checked, and what's lef
    - [ ] Start again, then close the window. The rule is gone, and the leases are listed on reopening.
    - [ ] With Internet Connection Sharing using port 67, Start shows "Could not bind".
 2. **Fix whatever that turns up**, then update the status here and in the README.
-3. **Fix the Remaining column for leases over 24 hours.** Its format leaves out days, so 49 hours would show as `01:00:00`. Found by reading the code; the default lease is 60 minutes.
-
 ## Known limit
 
 DHCP has no authentication. A device that fakes many MAC addresses and completes each request can still lease the whole pool, so use this on networks you trust.
