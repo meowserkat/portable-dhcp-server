@@ -61,8 +61,9 @@ function Log([string]$msg) {
 # ---------- Persistence ----------
 function Save-Leases {
     try {
-        $script:leases.Values | Select-Object MAC, IP, Hostname, State, @{n='Expires';e={$_.Expires.ToString('o')}} |
-            ConvertTo-Json | Set-Content -Path $script:leaseFile -Encoding UTF8
+        $rows = @($script:leases.Values | Select-Object MAC, IP, Hostname, State, @{n='Expires';e={$_.Expires.ToString('o')}})
+        # -InputObject, not a pipe: an empty pipe writes nothing, so deleted leases would stay in the file
+        ConvertTo-Json -InputObject $rows | Set-Content -Path $script:leaseFile -Encoding UTF8
     } catch { }
 }
 function Load-Leases {
