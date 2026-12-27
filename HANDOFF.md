@@ -1,5 +1,7 @@
 # Portable DHCP Server handoff
 
+> Moved to `meowserkat/portable-dhcp-server`. The project is now the repository root; any `portable-dhcp-server/` paths and `claude-projects` references below are from before the move.
+
 Written 2026-12-26 from the "DHCP Server" project chat. [README.md](README.md) covers running it and its features.
 This file covers why it is built this way, what has been checked, and what's left.
 
