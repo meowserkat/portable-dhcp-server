@@ -6,7 +6,7 @@ Written 2026-12-26 from the "DHCP Server" project chat. [README.md](README.md) c
 This file covers why it is built this way, what has been checked, and what's left.
 
 **Goal:** a DHCP server for Windows 10/11 with a GUI, which runs on a stock install with nothing added.
-**Repo:** `meowserkat/claude-projects` (public), folder `portable-dhcp-server/`. The other folders are separate projects.
+**Repo:** `meowserkat/portable-dhcp-server` (public).
 
 | File | Role |
 |---|---|
@@ -17,7 +17,7 @@ This file covers why it is built this way, what has been checked, and what's lef
 
 ## Current status
 
-- All work is on `main`: the original build (`0af438b`, 2026-11-22) and eight security fixes ([PR 25](https://github.com/meowserkat/claude-projects/pull/25), merged 2026-12-24).
+- All work is on `main`: the original build (`0af438b`, 2026-11-22) and eight security fixes (PR 25 of the old `claude-projects` repository, since deleted, merged 2026-12-24).
 - **It has never been reported as run on Windows.** PR 25's Windows checklist was still unticked when this was written.
 - **Checked on Linux** (PowerShell 7, stand-in socket, the script's real functions): DECLINE ownership, reply targets, reserved addresses, hostname cleaning, Hosts and log caps, and reuse of unanswered offers. The script parses without errors.
 - **Only read, never run:** the window, launcher and admin prompt, firewall rule, binding port 67, lease saving, and staying responsive in a flood.
