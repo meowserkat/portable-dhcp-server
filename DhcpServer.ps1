@@ -45,7 +45,15 @@ function UIntToIp([uint32]$u) {
 }
 function IpBytes([string]$ip) { return ([System.Net.IPAddress]::Parse($ip)).GetAddressBytes() }
 function UIntBE([uint32]$v) { $b = [BitConverter]::GetBytes($v); [Array]::Reverse($b); return $b }
-function Test-Ip([string]$s) { $o = $null; return ([System.Net.IPAddress]::TryParse($s.Trim(), [ref]$o) -and $o.AddressFamily -eq 'InterNetwork') }
+function Test-Ip([string]$s) {   # four plain numbers: .NET would read '192.168.1' as 192.168.0.1 and '010' as 8
+    $n = '(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)'
+    return $s.Trim() -match "^($n\.){3}$n$"
+}
+function Test-Mask([string]$s) {   # ones then zeros, e.g. 255.255.254.0
+    if (-not (Test-Ip $s)) { return $false }
+    $inv = [uint64](4294967295 - (IpToUInt $s.Trim()))
+    return ($inv -lt 4294967295 -and ($inv -band ($inv + 1)) -eq 0)
+}
 function Clean-Text([byte[]]$b) { return ([Text.Encoding]::ASCII.GetString($b) -replace '[\x00-\x1F\x7F]', '').Trim() }   # no control characters from the network
 
 # ---------- Logging ----------
@@ -63,21 +71,28 @@ function Save-Leases {
     try {
         $rows = @($script:leases.Values | Select-Object MAC, IP, Hostname, State, @{n='Expires';e={$_.Expires.ToString('o')}})
         # -InputObject, not a pipe: an empty pipe writes nothing, so deleted leases would stay in the file
-        ConvertTo-Json -InputObject $rows | Set-Content -Path $script:leaseFile -Encoding UTF8
-    } catch { }
+        # write a copy first and swap it in, so a crash can't leave half a file
+        $tmp = "$($script:leaseFile).tmp"
+        ConvertTo-Json -InputObject $rows | Set-Content -Path $tmp -Encoding UTF8 -ErrorAction Stop
+        if (Test-Path $script:leaseFile) { [IO.File]::Replace($tmp, $script:leaseFile, [NullString]::Value) }
+        else { [IO.File]::Move($tmp, $script:leaseFile) }
+    } catch { Log "Warning: could not save leases: $($_.Exception.Message)" }
 }
 function Load-Leases {
     if (-not (Test-Path $script:leaseFile)) { return }
     try {
-        $data = Get-Content $script:leaseFile -Raw | ConvertFrom-Json
+        $data = Get-Content $script:leaseFile -Raw -ErrorAction Stop | ConvertFrom-Json
         foreach ($l in @($data)) {
             if (-not $l.MAC) { continue }
             $script:leases[$l.MAC] = [pscustomobject]@{
                 MAC = $l.MAC; IP = $l.IP; Hostname = $l.Hostname; State = $l.State
-                Expires = [datetime]::Parse($l.Expires)
+                Expires = [datetime]::Parse($l.Expires, $null, 'RoundtripKind').ToUniversalTime()
             }
         }
-    } catch { }
+    } catch {
+        Copy-Item $script:leaseFile "$($script:leaseFile).bad" -Force -ErrorAction SilentlyContinue
+        Log "Warning: could not read saved leases (copy kept as dhcp-leases.json.bad): $($_.Exception.Message)"
+    }
 }
 
 # ---------- Interfaces ----------
@@ -94,7 +109,6 @@ function Load-Interfaces {
             [void]$cmbIf.Items.Add(("{0}  -  {1} / {2}  ({3})" -f $obj.Name, $obj.IP, $obj.Mask, $obj.Status))
         }
     }
-    if ($cmbIf.Items.Count -gt 0) { $cmbIf.SelectedIndex = 0 }
 }
 
 function Fill-Defaults {
@@ -140,7 +154,7 @@ function In-ServedNet([string]$ip) {
     return ((($u -band $m) -eq ($script:cfg.StartU -band $m)) -or (($u -band $im) -eq ((IpToUInt $script:cfg.ServerIP) -band $im)))
 }
 function Is-IpFree([string]$ip, [string]$mac) {
-    $now = Get-Date
+    $now = [datetime]::UtcNow   # lease times are UTC, so clock changes don't expire them
     foreach ($l in $script:leases.Values) {
         if ($l.IP -eq $ip -and $l.MAC -ne $mac -and $l.Expires -gt $now -and $l.State -ne 'Released') { return $false }
     }
@@ -151,7 +165,7 @@ function Get-FreeIp([string]$mac, [string]$requested) {
     if ($existing -and $existing.State -ne 'Declined' -and (In-Pool $existing.IP) -and (Is-IpFree $existing.IP $mac)) { return $existing.IP }
     if ($requested -and (In-Pool $requested) -and (Is-IpFree $requested $mac)) { return $requested }
     # prefer addresses never/long unused: first pass skips any address with an old lease record
-    $now = Get-Date; $used = @{}; $taken = @{}; $oldest = $null
+    $now = [datetime]::UtcNow; $used = @{}; $taken = @{}; $oldest = $null
     foreach ($l in $script:leases.Values) {
         $used[$l.IP] = $true
         if ($l.MAC -ne $mac -and $l.Expires -gt $now -and $l.State -ne 'Released') {
@@ -171,7 +185,7 @@ function Get-FreeIp([string]$mac, [string]$requested) {
 }
 function Set-Lease([string]$mac, [string]$ip, [string]$hostname, [string]$state, [datetime]$expires) {
     # remove any stale record holding this IP for a different MAC
-    $now = Get-Date
+    $now = [datetime]::UtcNow
     foreach ($k in @($script:leases.Keys)) {
         if ($k -ne $mac -and $script:leases[$k].IP -eq $ip -and ($script:leases[$k].State -ne 'Bound' -or $script:leases[$k].Expires -le $now)) { $script:leases.Remove($k) }
     }
@@ -285,13 +299,15 @@ function Handle-Packet([byte[]]$d) {
     $h.LastMsg = $tname; $h.LastSeen = Get-Date; $h.Count++
 
     Log ("<- {0} from {1} {2}{3}" -f $tname, $mac, $(if ($hostname) { "($hostname) " } else { '' }), $(if ($reqIp) { "req=$reqIp" } else { '' }))
-    $now = Get-Date
+    $now = [datetime]::UtcNow
 
     switch ($type) {
         1 { # DISCOVER
             $ip = Get-FreeIp $mac $reqIp
             if (-not $ip) { Log "!! Pool exhausted - no offer for $mac"; break }
-            Set-Lease $mac $ip $hostname 'Offered' $now.AddSeconds(60)
+            # a live lease stays as it is: a repeat (or faked) DISCOVER must not shorten it
+            $l = $script:leases[$mac]
+            if (-not ($l -and $l.State -eq 'Bound' -and $l.Expires -gt $now)) { Set-Lease $mac $ip $hostname 'Offered' $now.AddSeconds(60) }
             Send-Reply $d (Build-Reply $d 2 $ip $true) 2
             Log "-> OFFER $ip to $mac"
         }
@@ -327,7 +343,8 @@ function Handle-Packet([byte[]]$d) {
         }
         7 { # RELEASE
             $l = $script:leases[$mac]
-            if ($l) { $l.State = 'Released'; $l.Expires = $now; Log "   $mac released $($l.IP)"; $script:saveDue = $true }
+            if ($l -and $l.IP -eq $ciaddr -and (-not $srvId -or $srvId -eq $script:cfg.ServerIP)) { $l.State = 'Released'; $l.Expires = $now; Log "   $mac released $($l.IP)"; $script:saveDue = $true }
+            else { Log "   ignored RELEASE from $mac - it does not match a lease" }
         }
         8 { # INFORM
             Send-Reply $d (Build-Reply $d 5 $null $false) 5
@@ -342,17 +359,20 @@ function Remove-FirewallRule { Get-NetFirewallRule -DisplayName $script:fwRule -
 function Start-Dhcp {
     if ($cmbIf.SelectedIndex -lt 0) { [void][Windows.Forms.MessageBox]::Show('Select an interface.'); return }
     $iface = $script:ifaces[$cmbIf.SelectedIndex]
-    foreach ($t in @($txtStart, $txtEnd, $txtMask)) {
+    foreach ($t in @($txtStart, $txtEnd)) {
         if (-not (Test-Ip $t.Text)) { [void][Windows.Forms.MessageBox]::Show("Invalid IP: '$($t.Text)'"); return }
     }
+    if (-not (Test-Mask $txtMask.Text)) { [void][Windows.Forms.MessageBox]::Show("Invalid subnet mask: '$($txtMask.Text)'"); return }
     if ($txtGw.Text.Trim() -and -not (Test-Ip $txtGw.Text)) { [void][Windows.Forms.MessageBox]::Show('Invalid gateway'); return }
     $dns = @($txtDns.Text -split '[,; ]+' | Where-Object { $_ } )
     foreach ($x in $dns) { if (-not (Test-Ip $x)) { [void][Windows.Forms.MessageBox]::Show("Invalid DNS: $x"); return } }
     $mins = 0
-    if (-not [int]::TryParse($txtLease.Text, [ref]$mins) -or $mins -lt 1) { [void][Windows.Forms.MessageBox]::Show('Lease time must be minutes >= 1'); return }
+    if (-not [int]::TryParse($txtLease.Text, [ref]$mins) -or $mins -lt 1 -or $mins -gt 525600) { [void][Windows.Forms.MessageBox]::Show('Lease time must be 1 to 525600 minutes (one year)'); return }
 
     $s = IpToUInt $txtStart.Text.Trim(); $e = IpToUInt $txtEnd.Text.Trim(); $m = IpToUInt $txtMask.Text.Trim()
     if ($s -gt $e) { [void][Windows.Forms.MessageBox]::Show('Pool start must be <= pool end'); return }
+    # the free-address search walks the whole pool, so a huge one would freeze the window
+    if ($e - $s -ge 4096) { [void][Windows.Forms.MessageBox]::Show('Pool is limited to 4096 addresses'); return }
     $srvU = IpToUInt $iface.IP
     if ((($s -band $m) -ne ($srvU -band $m)) -or (($e -band $m) -ne ($srvU -band $m))) {
         $r = [Windows.Forms.MessageBox]::Show("Pool is not in the interface's subnet ($($iface.IP)/$($iface.Mask)). Start anyway?", 'Warning', 'YesNo', 'Warning')
@@ -368,13 +388,6 @@ function Start-Dhcp {
     }
 
     try {
-        # this program and this interface only; removed again on Stop
-        Remove-FirewallRule
-        $exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-        New-NetFirewallRule -DisplayName $script:fwRule -Direction Inbound -Protocol UDP -LocalPort 67 -Program $exe -InterfaceAlias $iface.Name -Action Allow -ErrorAction Stop | Out-Null
-    } catch { Log "Warning: could not add firewall rule: $($_.Exception.Message)" }
-
-    try {
         $u = New-Object System.Net.Sockets.UdpClient
         $u.ExclusiveAddressUse = $true   # no other program may share the port
         $u.EnableBroadcast = $true
@@ -383,10 +396,16 @@ function Start-Dhcp {
     } catch {
         $err = $_
         if ($u) { $u.Close() }
-        try { Remove-FirewallRule } catch { }
         [void][Windows.Forms.MessageBox]::Show("Could not bind UDP port 67 on $($iface.IP):`n$($err.Exception.Message)`n`nIs another DHCP server (or ICS) running?", 'Error', 'OK', 'Error')
         return
     }
+    try {
+        # this program and this interface only; removed again on Stop
+        Remove-FirewallRule
+        $exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        New-NetFirewallRule -DisplayName $script:fwRule -Direction Inbound -Protocol UDP -LocalPort 67 -Program $exe -InterfaceAlias $iface.Name -Action Allow -ErrorAction Stop | Out-Null
+    } catch { Log "Warning: could not add firewall rule: $($_.Exception.Message)" }
+
     $script:running = $true
     Set-UiRunning $true
     Log ("=== DHCP started on {0} ({1})  pool {2} - {3}" -f $iface.Name, $iface.IP, $txtStart.Text, $txtEnd.Text)
@@ -404,7 +423,9 @@ function Stop-Dhcp {
 
 # ---------- UI refresh ----------
 function Refresh-Lists {
-    $now = Get-Date
+    $now = [datetime]::UtcNow
+    $selected = @($lvLeases.SelectedItems | ForEach-Object { $_.SubItems[1].Text })
+    $top = if ($lvLeases.TopItem) { $lvLeases.TopItem.Index } else { 0 }
     $lvLeases.BeginUpdate(); $lvLeases.Items.Clear()
     foreach ($l in ($script:leases.Values | Sort-Object { try { IpToUInt $_.IP } catch { 0 } })) {
         $state = $l.State
@@ -413,11 +434,13 @@ function Refresh-Lists {
         $remain = if ($left.Ticks -le 0) { '-' } elseif ($left.Days) { '{0}d {1:hh\:mm\:ss}' -f $left.Days, $left } else { '{0:hh\:mm\:ss}' -f $left }
         $it = New-Object Windows.Forms.ListViewItem($l.IP)
         [void]$it.SubItems.Add($l.MAC); [void]$it.SubItems.Add([string]$l.Hostname)
-        [void]$it.SubItems.Add($state); [void]$it.SubItems.Add($l.Expires.ToString('yyyy-MM-dd HH:mm:ss')); [void]$it.SubItems.Add($remain)
+        [void]$it.SubItems.Add($state); [void]$it.SubItems.Add($l.Expires.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')); [void]$it.SubItems.Add($remain)
         if ($state -eq 'Bound') { $it.ForeColor = [Drawing.Color]::DarkGreen } elseif ($state -ne 'Offered') { $it.ForeColor = [Drawing.Color]::Gray }
         [void]$lvLeases.Items.Add($it)
+        if ($selected -contains $l.MAC) { $it.Selected = $true }
     }
     $lvLeases.EndUpdate()
+    if ($top -gt 0 -and $top -lt $lvLeases.Items.Count) { $lvLeases.TopItem = $lvLeases.Items[$top] }
 
     $lvHosts.BeginUpdate(); $lvHosts.Items.Clear()
     foreach ($h in ($script:hosts.Values | Sort-Object LastSeen -Descending)) {
@@ -540,6 +563,8 @@ $timer.Add_Tick({
 $form.Add_FormClosing({ $timer.Stop(); if ($script:running) { Stop-Dhcp } })
 
 # ---------- Launch ----------
+# clear a rule left by a killed run, unless a server is listening now
+try { if (-not (Get-NetUDPEndpoint -LocalPort 67 -ErrorAction SilentlyContinue)) { Remove-FirewallRule } } catch { }
 Load-Leases
 Load-Interfaces
 Set-UiRunning $false

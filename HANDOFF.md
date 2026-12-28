@@ -13,6 +13,7 @@ This file covers why it is built this way, what has been checked, and what's lef
 | `DhcpServer.ps1` | The whole app: UI, packet handling, leases, firewall rule |
 | `Start-DhcpServer.bat` | Double-click launcher |
 | `README.md` | Usage and limits |
+| `Test-DhcpServer.ps1` | Checks of the script's functions, no admin or network needed |
 | `dhcp-leases.json` | Created next to the script at runtime; ignored by git |
 
 ## Current status
@@ -20,8 +21,8 @@ This file covers why it is built this way, what has been checked, and what's lef
 - All work is on `main`: the original build (`0af438b`, 2026-11-22) and eight security fixes (PR 25 of the old `claude-projects` repository, since deleted, merged 2026-12-24).
 - **It has never been reported as run on Windows.** PR 25's Windows checklist was still unticked when this was written.
 - **Checked on Linux** (PowerShell 7, stand-in socket, the script's real functions): DECLINE ownership, reply targets, reserved addresses, hostname cleaning, Hosts and log caps, and reuse of unanswered offers. The script parses without errors.
-- **Only read, never run:** the window, launcher and admin prompt, firewall rule, binding port 67, lease saving, and staying responsive in a flood.
-- There are no automated tests in the repo.
+- **Only read, never run:** the window, launcher and admin prompt, firewall rule, binding port 67, and staying responsive in a flood.
+- **2026-12-27 audit fixes:** `Test-DhcpServer.ps1` passes on Windows PowerShell 5.1. It covers address and mask checks, DISCOVER and RELEASE on a live lease, lease saving and the list selection. The Start checks, firewall changes, UTC display and scroll position are not covered.
 
 ## Architecture decisions
 
