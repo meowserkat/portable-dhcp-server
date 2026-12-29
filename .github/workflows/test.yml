@@ -1,0 +1,15 @@
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      # "powershell" is Windows PowerShell 5.1, the version the app targets
+      - shell: powershell
+        run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File Test-DhcpServer.ps1
