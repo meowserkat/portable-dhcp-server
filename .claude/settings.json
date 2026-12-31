@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File \"$CLAUDE_PROJECT_DIR/Test-DhcpServer.ps1\" >&2 || exit 2",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

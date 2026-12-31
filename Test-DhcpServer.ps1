@@ -1,7 +1,8 @@
 # Checks the server's functions: no window, socket, firewall or admin rights needed.
 #   powershell -NoProfile -STA -ExecutionPolicy Bypass -File Test-DhcpServer.ps1
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-$ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'DhcpServer.ps1'), [ref]$null, [ref]$null)
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'DhcpServer.ps1'), [ref]$null, [ref]$parseErrors)
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -25,6 +26,9 @@ function New-Packet([int]$type, [string]$ciaddr = '0.0.0.0') {
     [Array]::Copy([byte[]](99, 130, 83, 99, 53, 1, $type, 255), 0, $p, 236, 8)
     return ,$p
 }
+
+# the tests load only functions, so catch a syntax error anywhere else in the script
+Check 'script parses' (-not $parseErrors)
 
 # addresses and masks
 Check 'accepts a full address' (Test-Ip ' 192.168.1.10 ')
